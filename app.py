@@ -556,6 +556,7 @@ if active_page == "Dashboard":
                 if len(serie) >= 4:
                     try:
                         # Modelo Exponencial Suavizado (Holt) para el Dashboard
+                        from statsmodels.tsa.holtwinters import ExponentialSmoothing
                         modelo = ExponentialSmoothing(serie.values, trend='add', seasonal=None, initialization_method="estimated").fit()
                         forecast_vals = modelo.forecast(4) # Proyectar 4 semanas al futuro
                         
@@ -859,6 +860,7 @@ if active_page == "Torre CEDIS":
                                 df_inv_cedis = pd.DataFrame(res_inv.data).sort_values(by='id').drop_duplicates(subset=['sku'], keep='last') if res_inv.data else pd.DataFrame(columns=['sku', 'existencias'])
                                 
                                 # 3. Llamar al motor matemático
+                                import mrp_engine
                                 excel_data = mrp_engine.consolidar_y_generar_excel(prov_consolidar, df_pedidos_prov, df_detalles, df_inv_cedis, df_catalogo)
                                 
                                 # 4. Actualizar estatus en base de datos para que desaparezcan de la bandeja
