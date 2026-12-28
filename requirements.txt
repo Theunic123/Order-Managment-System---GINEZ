@@ -10,3 +10,4 @@ xgboost
 statsmodels
 xlrd
 plotly
+extra-streamlit-components==0.1.81

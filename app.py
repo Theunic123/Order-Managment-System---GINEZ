@@ -1,28 +1,15 @@
 import pandas as pd
-import numpy as np
 import streamlit as st
 import datetime
 import calendar
-import plotly.express as px
-import plotly.graph_objects as go
-import io
-import os
-import base64
 import hashlib
-import etl_engine
-import mrp_engine 
-import ventas_etl
 from acceso_etl import puede_acceder_etl
 from data_access import leer_todos
 from supabase import create_client, Client
+from auth_session import COOKIE_NAME, create_session_cookie, read_session_cookie
+from navigation import navigation_pages, page_needs_movements
+from movement_service import create_movement, folio_exists, soft_delete_movement, update_movement
 
-# --- LIBRERÍAS MATEMÁTICAS ---
-from scipy.stats import norm, gamma, skew, gaussian_kde
-from xgboost import XGBRegressor
-from sklearn.ensemble import RandomForestRegressor, ExtraTreesRegressor
-from statsmodels.tsa.holtwinters import ExponentialSmoothing
-import warnings
-warnings.filterwarnings("ignore")
 
 # ==========================================
 # CONFIGURACIÓN DE PÁGINA
@@ -57,6 +44,11 @@ def cargar_datos_dashboard():
                    'id, sku, descripcion, sucursal, existencias, total'),
     )
 
+@st.cache_data(ttl=15)
+def cargar_movimientos_activos():
+    result = supabase.table('movimientos').select('*').eq('Activo', 1).execute()
+    return result.data or []
+
 # ==========================================
 # FUNCIONES DE SEGURIDAD Y HASHING
 # ==========================================
@@ -68,19 +60,27 @@ def registrar_bitacora(usuario, accion, detalle):
     supabase.table('bitacora').insert({"fecha": fecha_hora, "usuario": usuario, "accion": accion, "detalle": detalle}).execute()
 
 def check_initial_admin():
-    res = supabase.table('usuarios').select('id', count='exact').execute()
-    if res.count == 0:
-        pass_admin = st.secrets.get("ADMIN_PASS", "clave_local_123")
-        usuarios_prueba = [
-            {"username": "ginezti", "password": hash_password(pass_admin), "rol": "Admin Master", "correo": "N/A", "sucursal_asignada": "CEDIS"}
-        ]
-        supabase.table('usuarios').insert(usuarios_prueba).execute()
+    """Keep first-run provisioning without an embedded default password."""
+    admin_password = st.secrets.get("ADMIN_PASS", "")
+    if not admin_password:
+        return
+    result = supabase.table('usuarios').select('id', count='exact').execute()
+    if result.count == 0:
+        supabase.table('usuarios').insert([{
+            "username": "ginezti",
+            "password": hash_password(admin_password),
+            "rol": "Admin Master",
+            "correo": "N/A",
+            "sucursal_asignada": "CEDIS",
+        }]).execute()
 
-check_initial_admin()
+try:
+    import extra_streamlit_components as stx
+except ImportError:
+    st.error("Falta extra-streamlit-components. Instala las dependencias del proyecto.")
+    st.stop()
+cookies = stx.CookieManager(key="ginez_auth_cookie_manager")
 
-# ==========================================
-# SISTEMA DE LOGIN (Seguro contra recargas)
-# ==========================================
 if "autenticado" not in st.session_state:
     st.session_state.autenticado = False
 if "sucursal" not in st.session_state:
@@ -93,31 +93,55 @@ if "rol" not in st.session_state:
 def verificar_credenciales(username, password):
     hashed_pw = hash_password(password)
     res = supabase.table('usuarios').select('*').eq('username', username).eq('password', hashed_pw).execute()
-    if len(res.data) > 0:
-        return res.data[0]
-    return None
+    return res.data[0] if res.data else None
+
+def cargar_usuario_por_id(user_id):
+    res = supabase.table('usuarios').select('id, username, rol, correo, sucursal_asignada').eq('id', user_id).limit(1).execute()
+    return res.data[0] if res.data else None
 
 if not st.session_state.autenticado:
+    cookie_user_id = read_session_cookie(cookies.get(COOKIE_NAME), st.secrets.get("AUTH_COOKIE_SECRET", ""))
+    if cookie_user_id:
+        cookie_user = cargar_usuario_por_id(cookie_user_id)
+        if cookie_user:
+            st.session_state.autenticado = True
+            st.session_state.user_id = cookie_user['id']
+            st.session_state.username = cookie_user['username']
+            st.session_state.rol = cookie_user['rol']
+            st.session_state.correo = cookie_user.get('correo', 'N/A')
+            st.session_state.sucursal = cookie_user.get('sucursal_asignada', 'CEDIS')
+        else:
+            cookies.delete(COOKIE_NAME, key="delete_invalid_auth_cookie")
+
+if not st.session_state.autenticado:
+    if not st.session_state.get("_admin_bootstrap_checked", False):
+        check_initial_admin()
+        st.session_state._admin_bootstrap_checked = True
     st.title("🔐 Grupo GINEZ - Control Logístico")
     with st.form("login_form"):
         st.subheader("Inicio de Sesión")
         usuario_input = st.text_input("Usuario")
         password_input = st.text_input("Contraseña", type="password")
         submit_login = st.form_submit_button("Ingresar")
-        
         if submit_login:
             user_data = verificar_credenciales(usuario_input, password_input)
             if user_data:
+                secret = st.secrets.get("AUTH_COOKIE_SECRET", "")
+                if not secret:
+                    st.error("Configura AUTH_COOKIE_SECRET para habilitar sesiones persistentes.")
+                    st.stop()
                 st.session_state.autenticado = True
                 st.session_state.user_id = user_data['id']
                 st.session_state.username = user_data['username']
                 st.session_state.rol = user_data['rol']
                 st.session_state.correo = user_data.get('correo', 'N/A')
                 st.session_state.sucursal = user_data.get('sucursal_asignada', 'CEDIS')
+                cookie_value, expires_at = create_session_cookie(user_data['id'], secret)
+                cookies.set(COOKIE_NAME, cookie_value, key="set_auth_cookie", expires_at=expires_at, secure=True, same_site="strict")
                 registrar_bitacora(user_data['username'], "LOGIN", "El usuario inició sesión exitosamente.")
                 st.rerun()
             else:
-                st.error("❌ Usuario o contraseña incorrectos.")
+                st.error("Usuario o contraseña incorrectos.")
     st.stop()
 
 def str_to_date(date_str):
@@ -242,8 +266,7 @@ def modal_nuevo_registro():
             if not folio.strip(): 
                 st.error("⚠️ Folio obligatorio.")
             else:
-                check_folio = supabase.table('movimientos').select('Folio').eq('Folio', folio).execute()
-                if len(check_folio.data) > 0:
+                if folio_exists(supabase, folio):
                     st.error("❌ El Folio ya existe.")
                 else:
                     r_pdf, r_exc, r_pdf_sp, r_fac = guardar_archivos_fisicos(archivo_pdf, archivo_excel, archivo_pdf_sp, archivo_factura, folio, proveedor, destino, fecha, es_oc)
@@ -256,7 +279,8 @@ def modal_nuevo_registro():
                         "Ruta_PDF": r_pdf, "Ruta_Excel": r_exc, "Ruta_PDF_SinPrecios": r_pdf_sp, "Ruta_Factura": r_fac, 
                         "Activo": 1
                     }
-                    supabase.table('movimientos').insert(data_insert).execute()
+                    create_movement(supabase, data_insert)
+                    cargar_movimientos_activos.clear()
                     registrar_bitacora(st.session_state.username, "CREACIÓN", f"Se creó el folio {folio}.")
                     st.session_state.mensaje_exito = f"✅ Movimiento {folio} guardado."
                     st.rerun() 
@@ -342,13 +366,15 @@ def modal_editar_registro(df_mov):
                 for key, val in data_update.items():
                     if pd.isna(val): data_update[key] = None
 
-                supabase.table('movimientos').update(data_update).eq('Folio', folio_editar).execute()
+                update_movement(supabase, folio_editar, data_update)
+                cargar_movimientos_activos.clear()
                 registrar_bitacora(st.session_state.username, "ACTUALIZACIÓN", f"Editó folio {folio_editar}.")
                 st.session_state.mensaje_exito = f"🔄 Movimiento {folio_editar} actualizado."
                 st.rerun()
 
         if st.button("🗑️ Enviar a Papelera", type="primary", use_container_width=True):
-            supabase.table('movimientos').update({"Activo": 0}).eq('Folio', folio_editar).execute()
+            soft_delete_movement(supabase, folio_editar)
+            cargar_movimientos_activos.clear()
             st.session_state.mensaje_exito = f"🗑️ Movimiento {folio_editar} a papelera."
             st.rerun()
 
@@ -419,6 +445,7 @@ with st.sidebar:
     st.write(f"🏢 **Sucursal:** {st.session_state.sucursal}")
     st.write(f"🛡️ **Rol:** {st.session_state.rol}")
     if st.button("Cerrar Sesión", use_container_width=True):
+        cookies.delete(COOKIE_NAME, key="delete_auth_cookie")
         st.session_state.clear()
         st.rerun()
 
@@ -428,30 +455,19 @@ if "mensaje_exito" in st.session_state:
     del st.session_state.mensaje_exito
 
 # PESTAÑAS (Dashboard como página principal)
-tabs_names = ["📈 Dashboard (BI)", "📊 Operaciones (Folios)", "📅 Calendario", "🧠 Planeación (Pull)", "🏢 Torre CEDIS", "⚙️ Carga Datos (ETL)", "🪢 Reglas MDM", "👤 Mi Perfil"]
-if st.session_state.is_admin: tabs_names.append("🛡️ Panel Súper-Admin")
+pages = navigation_pages(st.session_state.is_admin)
+active_page = st.sidebar.radio("Seccion", pages, index=0, key="active_page")
 
-tabs = st.tabs(tabs_names)
-tab_dashboard = tabs[0]
-tab_operaciones = tabs[1]
-tab_calendario = tabs[2]
-tab_planeacion = tabs[3]
-tab_torre = tabs[4]
-tab_etl = tabs[5]
-tab_mdm = tabs[6]
-tab_perfil = tabs[7]
-if st.session_state.is_admin: tab_admin = tabs[8]
-
-# Cargar BD Operaciones
-res_movimientos = supabase.table('movimientos').select('*').eq('Activo', 1).execute()
-df_movimientos = pd.DataFrame(res_movimientos.data)
+if page_needs_movements(active_page):
+    df_movimientos = pd.DataFrame(cargar_movimientos_activos())
+else:
+    df_movimientos = pd.DataFrame()
 if df_movimientos.empty:
     df_movimientos = pd.DataFrame(columns=["id", "Folio", "Proveedor", "Fecha", "Estatus", "Entrega", "Recepcion", "Obs", "Destino", "Factura", "Calidad", "Monto", "F_Pago", "Est_Pago", "Tipo_Doc", "Ruta_PDF", "Ruta_Excel", "Ruta_PDF_SinPrecios", "Ruta_Factura", "Activo"])
 
-# ------------------------------------------
-# PESTAÑA 0: DASHBOARD DIRECTIVO (BI)
-# ------------------------------------------
-with tab_dashboard:
+if active_page == "Dashboard":
+    import plotly.express as px
+    import plotly.graph_objects as go
     st.subheader("📈 Control Directivo e Inteligencia de Negocios")
     
     # 1. Extracción optimizada de datos (Solo columnas necesarias para no saturar RAM)
@@ -608,7 +624,7 @@ with tab_dashboard:
 # ------------------------------------------
 # PESTAÑA 1: OPERACIONES
 # ------------------------------------------
-with tab_operaciones:
+if active_page == "Operaciones":
     c_btn1, c_btn2, c_btn3, c_btn4 = st.columns(4)
     with c_btn1:
         if st.session_state.permiso_edicion: 
@@ -659,7 +675,7 @@ with tab_operaciones:
 # ------------------------------------------
 # PESTAÑA 2: CALENDARIO
 # ------------------------------------------
-with tab_calendario:
+if active_page == "Calendario":
     st.markdown("### 📅 Programación y Recepción")
     hoy = datetime.date.today()
     col_mes, col_anio, _ = st.columns([1, 1, 3])
@@ -697,7 +713,7 @@ with tab_calendario:
 # ------------------------------------------
 # PESTAÑA 3: PLANEACIÓN DE LA DEMANDA
 # ------------------------------------------
-with tab_planeacion:
+if active_page == "Planeaci\u00f3n":
     col_titulo, col_boton = st.columns([3, 1])
     with col_titulo:
         st.subheader(f"🛒 Generación de Pedido - {st.session_state.sucursal}")
@@ -717,6 +733,7 @@ with tab_planeacion:
         calcular = st.form_submit_button("🚀 Calcular Demanda", type="primary")
 
     if calcular:
+        import mrp_engine
         with st.spinner("Analizando volatilidad y ejecutando torneo FVA (Syntetos-Boylan / XGBoost)..."):
             ventas = leer_todos(supabase, 'ventas_historicas',
                                 'id, sku, desc_sicar, sucursal, fecha, cantidad')
@@ -798,7 +815,7 @@ with tab_planeacion:
 # ------------------------------------------
 # PESTAÑA 4: TORRE DE CONTROL CEDIS (CONSOLIDACIÓN)
 # ------------------------------------------
-with tab_torre:
+if active_page == "Torre CEDIS":
     if st.session_state.sucursal == 'CEDIS' or st.session_state.is_admin:
         st.subheader("🏢 Torre de Control - Consolidación de Pedidos")
         st.markdown("Visualiza las solicitudes de las sucursales, aprueba entregas directas (DSD) y consolida compras para CEDIS.")
@@ -886,7 +903,9 @@ with tab_torre:
 # ------------------------------------------
 # PESTAÑA 4: CARGA DE DATOS (ETL)
 # ------------------------------------------
-with tab_etl:
+if active_page == "ETL":
+    import etl_engine
+    import ventas_etl
     if puede_acceder_etl(st.session_state.rol, st.session_state.sucursal):
         st.subheader("⚙️ Procesamiento de Datos (ETL)")
         st.markdown("El motor de limpieza procesará los Excels en la memoria RAM y los enviará normalizados a la Base de Datos.")
@@ -1017,14 +1036,14 @@ with tab_etl:
 # ------------------------------------------
 # PESTAÑA 5: REGLAS MDM (Diccionario, PKG y Logística)
 # ------------------------------------------
-with tab_mdm:
+if active_page == "MDM":
     if st.session_state.permiso_edicion:
         st.subheader("🪢 Gestión de Datos Maestros (MDM)")
         st.markdown("Corrige registros huérfanos, asigna PKG y define reglas de entrega logística.")
         
-        mdm_tab1, mdm_tab2, mdm_tab3 = st.tabs(["🚨 Corrección de Huérfanos", "📦 Asignación de PKG", "🚚 Logística de Entregas (DSD)"])
+        mdm_section = st.radio("Vista MDM", ["Huerfanos", "Asignacion de PKG", "Logistica DSD"], horizontal=True)
         
-        with mdm_tab1:
+        if mdm_section == "Huerfanos":
             st.info("El sistema detecta artículos vendidos que no existen en tu catálogo maestro.")
             ventas_mdm = leer_todos(supabase, 'ventas_historicas', 'id, sku, desc_sicar')
             catalogo_mdm = leer_todos(supabase, 'catalogo_maestro', 'sku', ordenar_por='sku')
@@ -1059,7 +1078,7 @@ with tab_mdm:
             else:
                 st.write("Sube tu historial de ventas primero en la pestaña ETL.")
 
-        with mdm_tab2:
+        if mdm_section == "Asignacion de PKG":
             st.info("Busca, filtra y edita el Case Pack (PKG) o Departamento de tus artículos.")
             cat_res = supabase.table('catalogo_maestro').select('*').execute()
             
@@ -1101,7 +1120,7 @@ with tab_mdm:
             else:
                 st.write("Sube el catálogo de SICAR en la pestaña ETL para empezar.")
                 
-        with mdm_tab3:
+        if mdm_section == "Logistica DSD":
             st.info("Define qué proveedores entregan directamente a qué sucursales. Todo lo que no esté aquí, se asume entrega en CEDIS.")
             
             c_log1, c_log2 = st.columns([1, 2])
@@ -1142,7 +1161,7 @@ with tab_mdm:
 # ------------------------------------------
 # PESTAÑA 6: PERFIL
 # ------------------------------------------
-with tab_perfil:
+if active_page == "Mi Perfil":
     st.subheader("Mi Perfil")
     with st.form("form_perfil"):
         nuevo_user = st.text_input("Cambiar Usuario", value=st.session_state.username)
@@ -1157,7 +1176,7 @@ with tab_perfil:
 # PESTAÑA 7: ADMIN (EDICIÓN DE USUARIOS)
 # ------------------------------------------
 if st.session_state.is_admin:
-    with tab_admin:
+    if active_page == "Panel Admin":
         st.subheader("Panel de Súper Administrador")
         
         res_usr = supabase.table('usuarios').select('id, username, rol, sucursal_asignada, correo').execute()
