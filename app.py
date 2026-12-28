@@ -77,6 +77,8 @@ def check_initial_admin():
 try:
     import extra_streamlit_components as stx
 except ImportError:
+    import logging
+    logging.getLogger(__name__).exception("Unable to initialize cookie component")
     st.error("Falta extra-streamlit-components. Instala las dependencias del proyecto.")
     st.stop()
 cookies = stx.CookieManager(key="ginez_auth_cookie_manager")
